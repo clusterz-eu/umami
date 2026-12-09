@@ -1,0 +1,56 @@
+name: verify-amd64
+on:
+  push:
+    branches: [verify/amd64]
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (native amd64, no build args)
+        run: |
+          uname -m
+          docker build --progress=plain -t umami:amd64 . 2>&1 | tee build.log | grep -E 'pnpm install|Lockfile|Done in|using pnpm|ERROR|error' || true
+          docker image inspect -f 'arch={{.Architecture}} size={{.Size}}' umami:amd64
+      - name: Run and check
+        run: |
+          set -eu
+          docker network create t
+          docker run -d --name db --network t --network-alias db -e POSTGRES_DB=umami -e POSTGRES_USER=umami -e POSTGRES_PASSWORD=umami postgres:15-alpine
+          for i in $(seq 1 30); do docker exec db pg_isready -U umami -d umami && break; sleep 2; done
+          SECRET=$(openssl rand -hex 32)
+          start() { # name port cmd...
+            n=$1; p=$2; shift 2
+            docker run -d --init --name $n --network t -p 127.0.0.1:$p:3000 \
+              -e DATABASE_URL=postgresql://umami:umami@db:5432/umami -e APP_SECRET=$SECRET \
+              -e TWO_FACTOR_ENCRYPTION_KEY=replace-me-with-a-64-character-hex-string umami:amd64 "$@"
+            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:$p/api/heartbeat >/dev/null 2>&1 && break; sleep 3; done
+            echo "== $n cmd: $*"
+            echo "heartbeat $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/api/heartbeat)"
+            echo "login page $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$p/login)"
+            code=$(curl -s -o auth.json -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"admin","password":"umami"}' http://127.0.0.1:$p/api/auth/login)
+            echo "sign-in $code token_chars=$(python3 -c 'import json;print(len(json.load(open("auth.json")).get("token","")))')"
+            test "$code" = 200
+            echo "state $(docker inspect -f '{{.State.Status}}' $n)"
+          }
+          start app1 43001
+          docker logs app1 2>&1 | grep -i -E 'migration' | tail -4
+          docker exec db psql -U umami -d umami -Atc 'select count(*), count(finished_at), count(rolled_back_at) from _prisma_migrations'
+          docker exec app1 sh -c 'uname -m; pnpm --version; grep "\"version\"" /usr/local/lib/node_modules/pnpm/dist/node_modules/undici/package.json; find / -name package.json -path "*node_modules/undici/package.json" 2>/dev/null | wc -l'
+          start app2 43002 pnpm start-docker
+          start app3 43003 pnpm run start-docker
+      - name: Trivy
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --scanners vuln --quiet --format json umami:amd64 > trivy.json
+          docker run --rm aquasec/trivy:latest --version | head -1
+          python3 - <<'PY'
+          import json,collections
+          d=json.load(open('trivy.json')); c=collections.Counter(); und=[]; hi=collections.Counter()
+          for r in d.get('Results',[]):
+              for v in r.get('Vulnerabilities') or []:
+                  c[v['Severity']]+=1
+                  if v['PkgName']=='undici': und.append((v['VulnerabilityID'],v['InstalledVersion']))
+                  if v['Severity'] in('HIGH','CRITICAL'): hi[(v['PkgName'],v['InstalledVersion'])]+=1
+          print('totals',dict(c)); print('undici findings',len(und),und); print('high/critical by package',dict(hi))
+          PY
